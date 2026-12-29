@@ -49,8 +49,12 @@ class _LoneSideError(ValueError):
     """A replicate without inference because one side is a single cluster or unit."""
 
 
-class _AllLoneSidesError(RuntimeError):
-    """Every replicate was such a :class:`_LoneSideError`: the sample is too small."""
+class _NoSlopesError(ValueError):
+    """A replicate without inference because covariate slopes are not identified."""
+
+
+class _AllWithheldError(RuntimeError):
+    """Every replicate was one of these two errors, which a larger sample can cure."""
 
 
 @dataclass
@@ -2502,7 +2506,7 @@ def simulate_power(
         p_values: List[float] = []
         rejections: List[bool] = []
         ci_contains_true: List[bool] = []
-        n_failures = n_lone = 0
+        n_failures = n_lone = n_no_slopes = 0
         last_error = "no simulation was run"
 
         for sim in range(n_simulations):
@@ -2614,7 +2618,9 @@ def simulate_power(
                     reason = getattr(result, "_inference_withheld_reason", None)
                     if reason is None:
                         raise ValueError("standard error at the rounding level of the outcome")
-                    raise _LoneSideError(f"inference withheld: {reason}")
+                    kinds = {"lone side": _LoneSideError, "slopes": _NoSlopesError}
+                    kind = kinds.get(getattr(result, "_withheld_for", "lone side"), ValueError)
+                    raise kind(f"inference withheld: {reason}")
 
                 # --- Extract results ---
                 if result_extractor is not None:
@@ -2658,16 +2664,18 @@ def simulate_power(
             ) as e:
                 n_failures += 1
                 n_lone += isinstance(e, _LoneSideError)
-                last_error = str(e) if isinstance(e, _LoneSideError) else f"{type(e).__name__}: {e}"
+                n_no_slopes += isinstance(e, _NoSlopesError)
+                withheld = isinstance(e, (_LoneSideError, _NoSlopesError))
+                last_error = str(e) if withheld else f"{type(e).__name__}: {e}"
                 if progress:
                     print(f"  Warning: Simulation {sim} failed: {e}")
                 continue
 
-        if n_lone == n_simulations:
-            raise _AllLoneSidesError(
-                "All simulations failed: the sample is too small, or treats too few units. "
-                f"Last error: {last_error}"
-            )
+        if n_lone + n_no_slopes == n_simulations:
+            cause = "the sample is too small, or treats too few units"
+            if n_no_slopes:
+                cause = "the covariates do not have enough support"
+            raise _AllWithheldError(f"All simulations failed: {cause}. Last error: {last_error}")
 
         # Warn if too many simulations failed
         failure_rate = n_failures / n_simulations
@@ -3264,9 +3272,10 @@ def simulate_sample_size(
     ------
     RuntimeError
         If every replicate of a search step fails (see :func:`simulate_power`). A
-        sample size at which every replicate has a single cluster or unit on one side
-        does not stop the search: it counts as power 0, unless it is the largest one
-        tried (the upper end of ``n_range``, or of the automatic range).
+        sample size at which every replicate has a single cluster or unit on one side,
+        or no inference because the slopes of the covariates are not identified, does
+        not stop the search: it counts as power 0, unless it is the largest one tried
+        (the upper end of ``n_range``, or of the automatic range).
 
     Examples
     --------
@@ -3352,8 +3361,9 @@ def simulate_sample_size(
         step_seed = int(master_rng.integers(0, 2**31))
         try:
             pwr = float(simulate_power(n_units=n, seed=step_seed, **common_kwargs).power)
-        except _AllLoneSidesError:
-            # One unit on a side: no p-value at this n, so look at larger samples.
+        except _AllWithheldError:
+            # One unit on a side, or slopes that are not identified: no p-value at this n, so
+            # look at larger samples.
             if largest:
                 raise
             pwr = 0.0

@@ -6,6 +6,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+import diff_diff.power as power_module
 from diff_diff import (
     TROP,
     CallawaySantAnna,
@@ -24,6 +25,7 @@ from diff_diff import (
     TripleDifference,
     TwoStageDiD,
     TwoWayFixedEffects,
+    WooldridgeDiD,
     compute_mde,
     compute_power,
     compute_sample_size,
@@ -3243,3 +3245,127 @@ class TestSurveyPowerConfigDesignStaleness:
         assert first.strata == second.strata
         assert first.psu == second.psu
         assert first.fpc == second.fpc
+
+
+class TestWithheldForAnotherReason:
+    """The error names the reason, and the search goes on where a larger sample can help.
+
+    That is where the covariate slopes are not identified, as on a side with one unit. A negative
+    variance ends the search.
+    """
+
+    KW = dict(outcome="y", unit="unit", time="t", first_treat="g")
+
+    @staticmethod
+    def _slopes(n_units=20, seed=0, every=None, **_):
+        """x averages 0 over the treated units. It is 0 in all comparison units but one in ``every``."""
+        rng = np.random.default_rng(seed)
+        unit, t = np.repeat(np.arange(n_units), 2), np.tile([1, 2], n_units)
+        d = pd.DataFrame(dict(unit=unit, t=t, g=2 * (unit % 2), x=0.0))
+        cell = (d["g"] == 2) & (d["t"] == 2)
+        x = rng.normal(size=cell.sum())
+        d.loc[d["g"] == 2, "x"] = np.repeat(x - x.mean(), 2)
+        if every is not None:
+            d.loc[(d["g"] == 0) & (unit // 2 % every == every - 1), "x"] = 1.0
+        d["y"] = rng.normal(size=n_units)[unit] + cell + rng.normal(size=len(d))
+        return d
+
+    @staticmethod
+    def _negative(n_units=60, seed=0, **_):
+        """A uniform Conley kernel over units on a line, which gives a negative variance."""
+        rng = np.random.default_rng(5)
+        n = 60
+        unit, t = np.repeat(np.arange(n), 5), np.tile(np.arange(1, 6), n)
+        g = np.array([0, 3, 4])[unit % 3]
+        x, level = rng.normal(size=n)[unit], rng.normal(size=n)[unit]
+        z, post = 0.6 * x + rng.normal(size=len(unit)), (g > 0) & (t >= g)
+        rng.uniform(size=n)
+        d = pd.DataFrame(dict(unit=unit, t=t, g=g, lat=0.0, lon=(unit % 10) / 10))
+        d["y"] = level + 0.3 * x * t + post * (1 + x + z) + rng.normal(size=len(unit))
+        return d
+
+    @pytest.mark.parametrize("case", ["slopes", "negative"])
+    @pytest.mark.parametrize("search", [False, True])
+    def test_reason_is_named(self, case, search):
+        if case == "slopes":
+            estimator = WooldridgeDiD()
+            generator, extra = self._slopes, dict(xtvar=["x"])
+            reason = "do not show how the effect varies"
+        else:
+            estimator = WooldridgeDiD(
+                cohort_trends=True,
+                vcov_type="conley",
+                conley_coords=("lat", "lon"),
+                conley_cutoff_km=0.22,
+                conley_metric="euclidean",
+                conley_kernel="uniform",
+                conley_lag_cutoff=2,
+            )
+            generator, extra, reason = self._negative, {}, "estimated variance is negative"
+        run = simulate_sample_size if search else simulate_power
+        size = dict(n_range=(20, 80)) if search else dict(n_units=60)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            with pytest.raises(RuntimeError, match=reason) as error:
+                run(
+                    estimator,
+                    data_generator=generator,
+                    estimator_kwargs={**self.KW, **extra},
+                    n_simulations=3,
+                    seed=1,
+                    progress=False,
+                    **size,
+                )
+        assert "too small" not in str(error.value) and "too few" not in str(error.value)
+
+    def test_search_goes_on_to_a_size_with_support(self):
+        """One comparison unit in 100 has the covariate, so there is none among 20 units."""
+        kwargs = dict(
+            data_generator=lambda **kw: self._slopes(every=100, **kw),
+            estimator_kwargs={**self.KW, "xtvar": ["x"]},
+            n_simulations=5,
+            seed=1,
+            progress=False,
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            with pytest.raises(RuntimeError, match="do not show how the effect varies"):
+                simulate_power(WooldridgeDiD(), n_units=20, **kwargs)
+            found = simulate_sample_size(WooldridgeDiD(), n_range=(20, 1000), **kwargs)
+        assert [step["n_units"] for step in found.search_path[:2]] == [20, 1000]
+        assert [step["power"] for step in found.search_path[:2]] == [0.0, 1.0]
+        # The 100th comparison unit is unit 198
+        assert 199 <= found.required_n < 1000 and found.power_at_n >= 0.8
+
+    @pytest.mark.parametrize("case, sizes", [("slopes", [20, 80]), ("negative", [20])])
+    def test_only_slopes_are_tried_again_with_more_units(self, case, sizes, monkeypatch):
+        """Without support anywhere the largest size raises; other failures end the search."""
+        tried = []
+        original = power_module.simulate_power
+
+        def recording(*args, **kwargs):
+            tried.append(kwargs["n_units"])
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(power_module, "simulate_power", recording)
+        self.test_reason_is_named(case, True)
+        assert tried == sizes
+
+    def test_one_treated_unit_is_still_a_small_sample(self):
+        def one_treated(**kwargs):
+            d = self._slopes(**kwargs)
+            d["g"] = np.where(d["unit"] == 1, 2, 0)
+            return d
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            with pytest.raises(RuntimeError, match="too small.*rests on a single unit"):
+                simulate_power(
+                    WooldridgeDiD(),
+                    data_generator=one_treated,
+                    estimator_kwargs=self.KW,
+                    n_units=20,
+                    n_simulations=3,
+                    seed=1,
+                    progress=False,
+                )

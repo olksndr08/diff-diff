@@ -10,6 +10,7 @@
 
 import copy
 import gc
+import itertools
 import pickle
 import warnings
 import weakref
@@ -100,8 +101,8 @@ class TestReferencePeriodFromTheData:
         if name != "no leads":
             leads = a[(a.event_time < 0) & ~a.is_reference]
             assert len(leads) >= 2
-            # Without never-treated units a linear trend in the leads is not identified
-            # (Proposition 1), so some rows are NaN - the same ones for both labels.
+            # Without never-treated units not every lead is identified (Proposition 1),
+            # so some rows are NaN - the same ones for both labels.
             if name != "no never-treated":
                 assert np.isfinite(leads[["att", "se"]].to_numpy()).all()
 
@@ -110,8 +111,7 @@ class TestReferencePeriodFromTheData:
     def test_pretrend_test_agrees_across_labels(self, name, n_leads):
         yearly = _fit(ImputationDiD, 1, name).pretrend_test(n_leads)
         biennial = _fit(ImputationDiD, 2, name).pretrend_test(n_leads)
-        identified = name != "no never-treated" or n_leads == 2
-        assert np.isfinite(yearly["f_stat"]) == np.isfinite(yearly["p_value"]) == identified
+        assert np.isfinite(yearly["f_stat"]) and np.isfinite(yearly["p_value"])
         for key in ("f_stat", "p_value", "df", "n_leads"):
             assert biennial[key] == pytest.approx(yearly[key], rel=1e-8, nan_ok=True), key
         assert {h // 2: v for h, v in biennial["lead_coefficients"].items()} == pytest.approx(
@@ -315,6 +315,28 @@ def _table(result, **kwargs):
     return result.aggregate("event_study", **kwargs).to_dataframe().set_index("event_time")
 
 
+def _adopted_by_all(cohorts=(4, 6, 8), seed=1, n_waves=8, n_each=40):
+    """The panel of #1228: periods 1 to 8, no pre-trend; without a 0 in ``cohorts``
+    every unit is treated at some point."""
+    rng = np.random.default_rng(seed)
+    cohort, n = np.repeat(cohorts, n_each), n_each * len(cohorts)
+    data = pd.DataFrame(
+        {
+            "unit": np.repeat(np.arange(n), n_waves),
+            "year": np.tile(np.arange(1, n_waves + 1), n),
+            "cohort": np.repeat(cohort, n_waves),
+        }
+    )
+    treated = (data.cohort > 0) & (data.year >= data.cohort)
+    data["y"] = np.repeat(rng.normal(size=n), n_waves) + 0.2 * data.year + treated
+    data["y"] += rng.normal(size=len(data))
+    data["x"] = np.random.default_rng(0).normal(size=len(data))
+    data["state"] = data.unit % 12
+    data["wt"] = 1.0 + data.unit % 3
+    data["stratum"] = data.state % 2
+    return data
+
+
 GROUPS = pytest.mark.filterwarnings("ignore:ImputationDiD. the treated cohorts form")
 
 
@@ -475,12 +497,14 @@ class TestGroupsOfCohortsWithoutACommonEventTime:
         assert all(h % 2 == 0 for h in domain.pretrend_test()["lead_coefficients"])
 
     @GROUPS
-    def test_without_never_treated_units_the_test_stays_undefined(self):
+    def test_without_never_treated_units_the_identified_leads_are_tested(self):
         """A linear trend in the leads is not identified (Proposition 1)."""
         result = ImputationDiD(pretrends=True).fit(_mixed((2011, 2008, 2014, 2013)), *COLS)
-        with pytest.warns(UserWarning, match="Rank-deficient"):
+        with pytest.warns(UserWarning, match="are left out"):
             test = result.pretrend_test()
-        assert np.isnan(test["f_stat"]) and np.isnan(test["p_value"])
+        kept = [h for h, c in test["lead_coefficients"].items() if np.isfinite(c)]
+        assert test["df"] == test["n_leads"] == len(kept) < len(test["lead_coefficients"])
+        assert np.isfinite(test["f_stat"]) and np.isfinite(test["p_value"])
 
     @GROUPS
     def test_label_free_of_leads_with_pretrends_false(self):
@@ -686,17 +710,18 @@ class TestJointTestNeedsAFullRankCovariance:
         assert 0 <= test["p_value"] <= 1
 
     def test_leads_of_very_different_scale(self, monkeypatch):
-        """F is the same when single leads (and their SEs) are in units 1e8 apart."""
+        """F is the same when the variances of the single directions are far apart."""
         from diff_diff.imputation_aggregation import _ImputationAggregationMixin
 
         result = self._fit("cluster", 6)
         expected = result.pretrend_test(5)
         original = _ImputationAggregationMixin._compute_lead_coefficients
-        scale = np.array([1e-8, 1.0, 1e4, 1e8, 1.0])
+        scale = np.array([1e-3, 1.0, 1e2, 1e3, 1.0])
 
         def rescaled(self, *args, **kwargs):
-            effects, gamma, vcov = original(self, *args, **kwargs)
-            return effects, gamma * scale, vcov * np.outer(scale, scale)
+            # The test uses the coefficients in the orthonormal basis, the last ones.
+            *rows, (beta, vcov) = original(self, *args, **kwargs)
+            return *rows, (beta * scale, vcov * np.outer(scale, scale))
 
         monkeypatch.setattr(_ImputationAggregationMixin, "_compute_lead_coefficients", rescaled)
         assert result.pretrend_test(5)["f_stat"] == pytest.approx(expected["f_stat"], rel=1e-6)
@@ -888,14 +913,19 @@ class TestJointTestNeedsAFullRankCovariance:
             seen.add(int(expected))
         assert len(seen) > 5
 
-    @GROUPS
-    def test_unidentified_leads_give_the_rank_warning_only(self):
-        result = ImputationDiD().fit(_mixed((2011, 2008, 2014, 2013)), *COLS)
-        with warnings.catch_warnings():
-            warnings.filterwarnings("error", message="ImputationDiD: the joint pre-trend test")
-            warnings.filterwarnings("error", message="pretrend_test: no variance")
-            with pytest.warns(UserWarning, match="Rank-deficient"):
-                assert np.isnan(result.pretrend_test()["f_stat"])
+    def test_rank_counts_the_identified_leads_only(self):
+        """No never-treated units: 4 of 6 leads are identified, so 5 clusters are enough."""
+        data = _adopted_by_all()
+        for n_groups, defined in ((4, False), (5, True)):
+            data["state"] = data.unit % n_groups
+            result = ImputationDiD(cluster="state").fit(data, *COLS)
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                test = result.pretrend_test()
+            assert test["n_leads"] == 4
+            assert np.isfinite(test["f_stat"]) == np.isfinite(test["p_value"]) == defined
+            singular = [w for w in caught if "numerically singular" in str(w.message)]
+            assert len(singular) == (0 if defined else 1)
 
 
 class TestBalanceUsesRowsOfPositiveWeight:
@@ -1107,3 +1137,530 @@ def test_event_times_without_a_lead_join_the_baseline(drop):
     assert one == pytest.approx(regression([-2]), rel=1e-8)
     assert _table(result).att[-2] == pytest.approx(one[-2], rel=1e-8)
     assert every[-2] < 0 < one[-2]
+
+
+def _recorded(call):
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        value = call()
+    return value, [str(w.message) for w in caught if "inplace" not in str(w.message)]
+
+
+class TestLeadsThatTheDataDoNotIdentify:
+    """``pretrend_test()`` tests the leads that the regression can identify (#1228)."""
+
+    DESIGNS = {
+        "plain": ({}, {}),
+        "covariate": ({}, {"covariates": ["x"]}),
+        "cluster": ({"cluster": "state"}, {}),
+        "survey": (
+            {},
+            {"survey_design": SurveyDesign(weights="wt", psu="state", strata="stratum")},
+        ),
+    }
+
+    def test_default_without_never_treated_units(self):
+        """The two leads left out add nothing: the test equals the one of the other four."""
+        result = ImputationDiD().fit(_adopted_by_all(), *COLS)
+        for n_leads, requested in ((None, 6), (5, 5)):
+            test, messages = _recorded(lambda: result.pretrend_test(n_leads))
+            latest, none = _recorded(lambda: result.pretrend_test(4))
+            assert none == []
+            assert latest["p_value"] == pytest.approx(0.6404210886, abs=1e-9)
+            for key in ("f_stat", "p_value"):
+                assert test[key] == pytest.approx(latest[key], rel=1e-9)
+            assert test["df"] == test["n_leads"] == 4
+            assert len(test["lead_coefficients"]) == requested
+            left_out = [h for h, c in test["lead_coefficients"].items() if np.isnan(c)]
+            assert left_out == [-7, -6][6 - requested :]  # the earliest
+            assert len(messages) == 1
+            assert f"event times {left_out} are left out" in messages[0]
+            assert "uses the other 4 lead(s)" in messages[0]
+            assert "relative to the leads left out" in messages[0]
+            assert "same linear function of event time in every cohort" in messages[0]
+            assert "_lead_" not in messages[0]
+
+    def test_unchanged_with_never_treated_units(self):
+        result = ImputationDiD().fit(_adopted_by_all((4, 6, 8, 0)), *COLS)
+        test, messages = _recorded(result.pretrend_test)
+        assert messages == [] and test["n_leads"] == test["df"] == 6
+        assert test["p_value"] == pytest.approx(0.3340840615, abs=1e-9)
+
+    @pytest.mark.parametrize("drop", [0.0, 0.1])
+    @pytest.mark.parametrize("name", list(DESIGNS))
+    def test_same_result_whichever_lead_is_left_out(self, name, drop, monkeypatch):
+        import diff_diff.imputation_aggregation as module
+
+        data = _adopted_by_all()
+        if name == "survey":
+            data["wt"] = 1.0 + data.unit // 5 % 3
+        data = data[np.random.default_rng(5).random(len(data)) >= drop]
+        init, fit = self.DESIGNS[name]
+        result = ImputationDiD(**init).fit(data, *COLS, **fit)
+        expected = result.pretrend_test()
+        select, seen = module._independent_columns, set()
+        for pair in itertools.combinations(range(6), 2):
+
+            def pair_last(X, order, limit, _pair=pair):
+                return select(X, [j for j in order if j not in _pair] + list(_pair), limit)
+
+            # The rule goes back from the treatment; here the pair comes last instead.
+            monkeypatch.setattr(module, "_independent_columns", pair_last)
+            test = result.pretrend_test()
+            assert test["n_leads"] == 4
+            assert test["f_stat"] == pytest.approx(expected["f_stat"], rel=1e-8)
+            assert test["p_value"] == pytest.approx(expected["p_value"], rel=1e-8)
+            seen.add(tuple(h for h, c in test["lead_coefficients"].items() if np.isnan(c)))
+        assert len(seen) >= 10
+
+    @pytest.mark.parametrize("scale", [1e-8, 1e8])
+    def test_scale_and_row_order(self, scale):
+        data = _adopted_by_all()
+        expected = ImputationDiD().fit(data, *COLS).pretrend_test()
+        other = data.assign(y=data.y * scale).sample(frac=1, random_state=1)
+        test = ImputationDiD().fit(other, *COLS).pretrend_test()
+        assert test["n_leads"] == 4
+        assert test["f_stat"] == pytest.approx(expected["f_stat"], rel=1e-7)
+
+    def test_a_common_linear_trend_is_invisible_and_other_patterns_are_not(self):
+        """The same line in event time for every cohort is a time trend plus unit effects:
+        if it goes on after treatment, the ATT does not change either."""
+        data = _adopted_by_all()
+        since = data.year - data.cohort
+        plain = ImputationDiD().fit(data, *COLS)
+        expected = plain.pretrend_test()
+        for line, bias in ((since + 1, 0.0), ((since + 1) * (since < 0), -0.65)):
+            result = ImputationDiD().fit(data.assign(y=data.y + 0.3 * line), *COLS)
+            test = result.pretrend_test()
+            assert test["f_stat"] == pytest.approx(expected["f_stat"], rel=1e-8)
+            assert result.att - plain.att == pytest.approx(bias, abs=1e-7)
+        slope = data.cohort.map({4: 0.0, 6: 0.0, 8: 1.0})
+        by_cohort = data.assign(y=data.y + slope * since * (since < 0))
+        assert ImputationDiD().fit(by_cohort, *COLS).pretrend_test()["p_value"] < 1e-4
+        jump = data.assign(y=data.y + (since == -2))
+        assert ImputationDiD().fit(jump, *COLS).pretrend_test()["p_value"] < 1e-4
+
+    def test_comparison_units_that_enter_late(self):
+        """Period 1 holds the treated cohort only, so its lead is a period effect."""
+        data = _adopted_by_all((5, 0))
+        data = data[(data.cohort > 0) | (data.year > 1)]
+        result = ImputationDiD(pretrends=True).fit(data, *COLS)
+        test, messages = _recorded(result.pretrend_test)
+        latest = result.pretrend_test(2)
+        assert test["n_leads"] == test["df"] == 2
+        assert test["f_stat"] == pytest.approx(latest["f_stat"], rel=1e-9)
+        assert np.isnan(test["lead_coefficients"].pop(-4))
+        assert test["lead_coefficients"] == pytest.approx(latest["lead_coefficients"])
+        assert len(messages) == 1
+        assert "event times [-4] are left out: unit and period effects explain" in messages[0]
+        assert "relative" not in messages[0] and "linear" not in messages[0]
+
+    @pytest.mark.parametrize("scale", [1e-3, 1.0, 1e6])
+    def test_leads_are_left_out_before_covariates(self, scale):
+        """A covariate that is a function of event time ties up one more lead. It is in
+        the model of the untreated outcome, so the test is about the leads given it."""
+        data = _adopted_by_all()
+        data["z"] = scale * np.log1p(np.maximum(data.cohort - data.year, 0))
+        test = ImputationDiD().fit(data, *COLS, covariates=["z", "x"]).pretrend_test()
+        assert test["n_leads"] == 3
+        assert test["f_stat"] == pytest.approx(0.7534339619, rel=1e-6)
+        shifted = data.assign(y=data.y + 2.0 * data.z / scale * (data.year < data.cohort))
+        again = ImputationDiD().fit(shifted, *COLS, covariates=["z", "x"]).pretrend_test()
+        assert again["f_stat"] == pytest.approx(test["f_stat"], rel=1e-6)
+
+    @pytest.mark.parametrize("name", ["plain", "cluster", "survey", "bootstrap"])
+    @pytest.mark.parametrize("cohorts", [(4, 6, 8, 0), (4, 6, 8)])
+    def test_a_covariate_that_duplicates_a_lead_stays(self, name, cohorts):
+        """The lead gives way in the test and the event study, whatever the units."""
+        data = _adopted_by_all(cohorts)
+        lead = ((data.cohort > 0) & (data.year - data.cohort == -2)).astype(float)
+        data["y"] += 2 * lead
+        init, fit = self.DESIGNS.get(name, ({"n_bootstrap": 20, "seed": 1}, {}))
+        n_tested, tests = 5 if 0 in cohorts else 3, []
+        for scale in (1e-3, 1.0, 1e3):
+            data["z"] = scale * lead
+            estimator = ImputationDiD(pretrends=True, **init)
+            result = estimator.fit(data, *COLS, covariates=["z"], **fit)
+            test, messages = _recorded(result.pretrend_test)
+            tests.append(test)
+            assert test["n_leads"] == test["df"] == n_tested
+            assert np.isnan(test["lead_coefficients"][-2])
+            assert len(messages) == 1
+            assert "event times [-2] are left out: they are collinear with" in messages[0]
+            assert "covariate(s) ['z']" in messages[0]
+            latest, messages = _recorded(lambda: result.pretrend_test(1))
+            assert latest["n_leads"] == latest["df"] == 0
+            assert np.isnan(latest["f_stat"]) and np.isnan(latest["p_value"])
+            assert len(messages) == 1 and "covariate(s) ['z']" in messages[0]
+            table = _table(result)
+            assert table.loc[-2, ["att", "se", "p_value"]].isna().all()
+            leads = table[(table.index < -1) & table.att.notna()]
+            assert len(leads) == n_tested and np.isfinite(leads.se.astype(float)).all()
+        for test in tests:
+            assert test["f_stat"] == pytest.approx(tests[0]["f_stat"], rel=1e-8)
+            assert test["p_value"] == pytest.approx(tests[0]["p_value"], rel=1e-8)
+        if name == "plain" and 0 in cohorts:  # the regression with explicit dummies
+            rows = data[(data.cohort == 0) | (data.year < data.cohort)]
+            since = (rows.year - rows.cohort).where(rows.cohort > 0)
+            columns = [since == h for h in range(-7, -2)] + [rows.z]
+            columns += [rows.unit == u for u in rows.unit.unique()]
+            columns += [rows.year == t for t in range(2, 9)]
+            X = np.column_stack(columns).astype(float)
+            expected = np.linalg.lstsq(X, rows.y.to_numpy(), rcond=None)[0][:5]
+            kept = [tests[-1]["lead_coefficients"][h] for h in range(-7, -2)]
+            assert kept == pytest.approx(expected, abs=1e-8)
+
+    @staticmethod
+    def _close_to_a_lead(gap, scale=1.0, cohorts=(4, 6, 8, 0), two_covariates=False):
+        """``z`` equals the lead at -2 up to ``gap * x``, and x matters for the outcome."""
+        data = _adopted_by_all(cohorts)
+        since = (data.year - data.cohort).where(data.cohort > 0)
+        data["z"] = scale * ((since == -2) + gap * data.x)
+        if two_covariates:  # z - v equals the lead at -2 up to gap * x
+            data["z"] = scale * since.isin([-2, -3])
+            data["v"] = (since == -3) + gap * data.x
+        data["y"] += 6 * data.x
+        return data, ["z", "v"] if two_covariates else ["z"]
+
+    @staticmethod
+    def _f_from_an_orthonormal_basis(data, covariates, leads):
+        """Wald F of the leads, clustered by unit, without the library's fit."""
+        rows = data[(data.cohort == 0) | (data.year < data.cohort)]
+        since = (rows.year - rows.cohort).where(rows.cohort > 0)
+        fixed = [rows.unit == u for u in rows.unit.unique()]
+        fixed += [rows.year == t for t in np.sort(rows.year.unique())[1:]]
+        columns = [*fixed, *(rows[c] for c in covariates), *(since == h for h in leads)]
+        X = np.column_stack(columns).astype(float)
+        basis = np.linalg.qr(X / np.linalg.norm(X, axis=0))[0]
+        y, k, n = rows.y.to_numpy(), len(leads), len(rows)
+        beta = basis.T @ y
+        scores = pd.DataFrame(basis[:, -k:] * (y - basis @ beta)[:, None])
+        scores = scores.groupby(rows.unit.to_numpy()).sum().to_numpy()
+        n_units = len(scores)
+        # Unit effects are nested in the clusters; the other columns count.
+        n_columns = X.shape[1] - n_units + 1
+        factor = n_units / (n_units - 1) * (n - 1) / (n - n_columns)
+        V = factor * scores.T @ scores
+        return beta[-k:] @ np.linalg.solve(V, beta[-k:]) / k
+
+    @pytest.mark.parametrize("name", ["plain", "cluster", "survey", "bootstrap"])
+    @pytest.mark.parametrize("cohorts", [(4, 6, 8, 0), (4, 6, 8)])
+    @pytest.mark.parametrize("gap, two_covariates", [(1e-4, False), (4e-8, False), (4e-8, True)])
+    def test_covariates_close_to_a_lead(self, gap, two_covariates, cohorts, name):
+        """The leads stand for x here, so the test must reject, whatever the units of z.
+
+        At 4e-8 the results were NaN while the fit used the covariates and leads
+        themselves, whose smallest direction the solver cut off. It now uses an
+        orthonormal basis, so what counts is what the lead adds to the covariates.
+        """
+        init, fit = self.DESIGNS.get(name, ({"n_bootstrap": 20, "seed": 1}, {}))
+        tests = []
+        for scale in (1e-3, 1.0, 1e3):
+            data, covariates = self._close_to_a_lead(gap, scale, cohorts, two_covariates)
+            result = ImputationDiD(pretrends=True, **init).fit(
+                data, *COLS, covariates=covariates, **fit
+            )
+            test = result.pretrend_test()
+            tests.append(test)
+            # With two covariates and the lead at -2 the one at -3 adds nothing.
+            assert test["n_leads"] == (6 if 0 in cohorts else 4) - two_covariates
+            assert np.isnan(test["lead_coefficients"][-3]) == two_covariates
+            assert test["p_value"] < 1e-14
+            assert test["f_stat"] == pytest.approx(tests[0]["f_stat"], rel=1e-3)
+            table = _table(result)
+            kept = [h for h, c in test["lead_coefficients"].items() if np.isfinite(c)]
+            assert np.isfinite(table.loc[kept, ["att", "se"]].to_numpy(dtype=float)).all()
+        if name == "plain":
+            expected = self._f_from_an_orthonormal_basis(data, covariates, kept)
+            assert tests[-1]["f_stat"] == pytest.approx(expected, rel=2e-2)
+
+    @pytest.mark.parametrize("scale", [1e-3, 1.0, 1e3])
+    @pytest.mark.parametrize("name", ["plain", "cluster", "survey", "bootstrap"])
+    @pytest.mark.parametrize("cohorts", [(4, 6, 8, 0), (4, 6, 8)])
+    def test_no_inference_if_a_lead_cannot_be_told_apart(self, cohorts, name, scale):
+        """The lead at -2 adds more than rounding and less than the solver resolves."""
+        data, covariates = self._close_to_a_lead(1e-8, scale, cohorts)
+        init, fit = self.DESIGNS.get(name, ({"n_bootstrap": 20, "seed": 1}, {}))
+
+        def rows_and_test():
+            result = ImputationDiD(pretrends=True, **init).fit(
+                data, *COLS, covariates=covariates, **fit
+            )
+            return result, _table(result), result.pretrend_test()
+
+        (result, table, test), messages = _recorded(rows_and_test)
+        told = [m for m in messages if "too close to collinear to be told apart" in m]
+        assert len(told) == 2  # the event study and the test
+        assert all("event times [-2] and covariate(s) ['z'] are" in m for m in told)
+        assert np.isnan(test["f_stat"]) and np.isnan(test["p_value"])
+        assert test["n_leads"] == test["df"] == 0
+        assert sorted(test["lead_coefficients"]) == list(range(-7, -1))
+        assert np.isnan(list(test["lead_coefficients"].values())).all()
+        numbers = ["att", "se", "t_stat", "p_value", "conf_int_lower", "conf_int_upper"]
+        assert table.loc[range(-7, -1), numbers].isna().all(axis=None)
+        plain = ImputationDiD(pretrends=True, **init).fit(data, *COLS, covariates=["x"], **fit)
+        after = np.isfinite(_table(plain)["se"].astype(float)) & (table.index >= 0)
+        assert after.any() and np.isfinite(result.att) and np.isfinite(result.se)
+        assert np.isfinite(table.loc[after, ["att", "se"]].to_numpy(dtype=float)).all()
+
+    @pytest.mark.parametrize("cohorts, n_tested", [((4, 6, 8, 0), 5), ((4, 6, 8), 3)])
+    def test_the_two_limits(self, cohorts, n_tested):
+        """At rounding level a lead is tied to the covariate, as if they were equal."""
+
+        def test_at(gap):
+            data, covariates = self._close_to_a_lead(gap, cohorts=cohorts)
+            result = ImputationDiD().fit(data, *COLS, covariates=covariates)
+            return _recorded(result.pretrend_test)
+
+        equal, _ = test_at(0.0)
+        assert equal["n_leads"] == n_tested
+        for gap in (1e-10, 1e-12):
+            tied, messages = test_at(gap)
+            assert tied["n_leads"] == n_tested and np.isnan(tied["lead_coefficients"][-2])
+            assert tied["f_stat"] == pytest.approx(equal["f_stat"], rel=1e-6)
+            assert len(messages) == 1
+            assert "event times [-2] are left out: they are collinear with" in messages[0]
+        between, messages = test_at(1e-8)
+        assert np.isnan(between["f_stat"]) and "told apart" in messages[0]
+        above, messages = test_at(1e-6)
+        assert above["n_leads"] == n_tested + 1 and above["p_value"] < 1e-100
+
+    def test_rank_deficient_action_if_a_lead_cannot_be_told_apart(self):
+        data, covariates = self._close_to_a_lead(1e-8)
+
+        def test_with(action):
+            estimator = ImputationDiD(rank_deficient_action=action)
+            return estimator.fit(data, *COLS, covariates=covariates).pretrend_test()
+
+        silent, messages = _recorded(lambda: test_with("silent"))
+        assert np.isnan(silent["f_stat"]) and messages == []
+        with pytest.raises(ValueError, match="rank-deficient.*told apart"):
+            test_with("error")
+
+    @pytest.mark.parametrize("name", ["plain", "cluster", "bootstrap"])
+    @pytest.mark.parametrize("drop", [0.0, 0.1])
+    def test_row_order_does_not_choose_the_leads(self, name, drop):
+        """Several leads are tied in several ways here, with equal norms: the order of
+        the rows decided which ones the pivoted QR left out."""
+        data = _adopted_by_all()
+        data["y"] += 5.0 * (data.year - data.cohort == -2)
+        data = data[np.random.default_rng(5).random(len(data)) >= drop]
+        init = self.DESIGNS.get(name, ({"n_bootstrap": 20, "seed": 1}, {}))[0]
+        numbers = ["att", "se", "p_value", "conf_int_lower", "conf_int_upper"]
+
+        def leads_of(frame):
+            result = ImputationDiD(pretrends=True, **init).fit(frame, *COLS)
+            return _table(result).loc[range(-7, -1), numbers].astype(float), result
+
+        expected, _ = leads_of(data)
+        assert list(expected.index[expected.att.isna()]) == [-7, -6]
+        for seed in range(15):
+            leads, result = leads_of(data.sample(frac=1, random_state=seed))
+            pd.testing.assert_frame_equal(leads, expected, rtol=1e-7, atol=1e-9)
+        coefficients = pd.Series(result.pretrend_test()["lead_coefficients"])
+        assert coefficients.to_numpy() == pytest.approx(expected.att, abs=1e-8, nan_ok=True)
+
+    def test_row_order_does_not_change_the_plot(self):
+        matplotlib = pytest.importorskip("matplotlib")
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+
+        from diff_diff import plot_event_study
+
+        data = _adopted_by_all()
+        data["y"] += 5.0 * (data.year - data.cohort == -2)
+
+        def drawn(frame):
+            result = ImputationDiD(pretrends=True).fit(frame, *COLS)
+            ax = plot_event_study(result.aggregate("event_study"), show=False)
+            values = np.concatenate([np.ravel(line.get_xydata()) for line in ax.lines])
+            plt.close(ax.figure)
+            return values
+
+        expected = drawn(data)
+        for seed in range(12):
+            values = drawn(data.sample(frac=1, random_state=seed))
+            assert values == pytest.approx(expected, abs=1e-8, nan_ok=True)
+
+    def test_which_event_time_shows_a_jump(self):
+        """A jump at a lead that stays appears where it is. One at a lead that is left out
+        moves the others, here with the opposite sign: lead -6 is minus leads -4 and -2."""
+        data = _adopted_by_all()
+        since = data.year - data.cohort
+
+        def leads_with(jump):
+            result = ImputationDiD(pretrends=True).fit(data.assign(y=data.y + jump), *COLS)
+            return _table(result).att.astype(float).loc[range(-7, -1)]
+
+        plain = leads_with(0.0)
+        for event_time, expected in (
+            (-2, [np.nan, np.nan, 0, 0, 0, 1]),
+            (-3, [np.nan, np.nan, 0, 0, 1, 0]),
+            (-6, [np.nan, np.nan, 0, -1, 0, -1]),
+        ):
+            change = leads_with(1.0 * (since == event_time)) - plain
+            assert change.to_numpy() == pytest.approx(expected, abs=1e-8, nan_ok=True)
+
+    @pytest.mark.parametrize("sign", [1.0, -1.0])
+    def test_the_sign_depends_on_how_the_lead_left_out_is_tied(self, sign):
+        """z = W[-2] - W[-3] ties lead -3 to W[-2] - z: a jump there raises lead -2."""
+        data = _adopted_by_all((4, 6, 8, 0))
+        since = (data.year - data.cohort).where(data.cohort > 0)
+        jump = (since == -3).astype(float)
+        data["z"] = (since == -2) - sign * jump
+        coefficients = []
+        for outcome in (data.y, data.y + jump):
+            fit = ImputationDiD(pretrends=True).fit(data.assign(y=outcome), *COLS, covariates=["z"])
+            test = fit.pretrend_test()["lead_coefficients"]
+            assert np.isnan(test[-3])
+            assert _table(fit).att[-2] == pytest.approx(test[-2])
+            coefficients.append(test[-2])
+        assert coefficients[1] - coefficients[0] == pytest.approx(sign, abs=1e-8)
+
+    @pytest.mark.parametrize("missing", [False, True])
+    def test_scores_of_lower_rank_than_the_leads(self, missing):
+        """The shocks move both leads together, so the test is undefined. In the basis one
+        coordinate has a variance of rounding error only, which its correlation hides."""
+        data = pd.DataFrame(
+            [(u, t, 4 * (u < 20)) for u in range(40) for t in range(1, 5)],
+            columns=["unit", "year", "cohort"],
+        )
+        shock = (data.unit - 9.5) * data.year.map({1: 1, 2: 0, 3: -1, 4: 0})
+        data["y"] = 2.0 * data.year + data.unit % 3 + (data.cohort > 0) * (shock + (data.year == 2))
+        if missing:
+            data = data[(data.unit != 30) | (data.year != 2)]
+        for seed in (None, 0, 1):
+            rows = data if seed is None else data.sample(frac=1, random_state=seed)
+            result = ImputationDiD(pretrends=True).fit(rows, *COLS)
+            with pytest.warns(UserWarning, match="singular .rank 1 at most"):
+                test = result.pretrend_test()
+            assert test["n_leads"] == 2
+            assert np.isnan(test["f_stat"]) and np.isnan(test["p_value"])
+            assert np.isfinite(_table(result).loc[[-3, -2], ["att", "se"]].astype(float)).all(None)
+
+    @pytest.mark.parametrize("name", ["plain", "cluster", "survey"])
+    def test_exact_fit_with_a_covariate_close_to_a_lead(self, name):
+        """The way back from the basis magnifies rounding error 1e7 times; it stays that."""
+        data, covariates = self._close_to_a_lead(4e-8, cohorts=(4, 6, 8, 0))
+        since = (data.year - data.cohort).where(data.cohort > 0)
+        data["y"] = data.unit % 3 + 2.0 * data.year + (since >= 0) + (since == -2)
+        init, fit = self.DESIGNS.get(name, ({}, {}))
+        result = ImputationDiD(pretrends=True, **init).fit(
+            data, *COLS, covariates=covariates, **fit
+        )
+        with pytest.warns(RuntimeWarning, match="rounding level"):
+            lead = _table(result).loc[-2]
+        assert lead.att == pytest.approx(1.0, abs=1e-6)
+        fields = ["se", "t_stat", "p_value", "conf_int_lower", "conf_int_upper"]
+        assert lead[fields].astype(float).isna().all()
+        for n_leads in (1, None):
+            with pytest.warns(RuntimeWarning, match="rounding level"):
+                test = result.pretrend_test(n_leads)
+            assert np.isnan(test["f_stat"]) and np.isnan(test["p_value"])
+
+    @pytest.mark.parametrize("level", [0.0, 1e6])
+    @pytest.mark.parametrize("noise", [0.0, 0.3])
+    def test_exact_fit_with_covariates_close_to_each_other(self, noise, level):
+        """Two covariates differ by 2**-18 of x, and x explains the outcome, whatever its level."""
+        for seed in range(12):
+            rng = np.random.default_rng(seed)
+            data = pd.DataFrame(
+                [(f"{g}_{i}", t, g) for g in (5, 0) for i in range(40) for t in range(1, 9)],
+                columns=["unit", "time", "first"],
+            )
+            v, x = rng.integers(-50, 50, len(data)), rng.integers(-5, 6, len(data))
+            data["z1"], data["z2"], data["x"] = 1.0 * v, v + 2.0**-18 * x, 1.0 * x
+            data["y"] = level + data["time"] / 4 + x + noise * rng.normal(size=len(data))
+
+            def joint(covariates):
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    fit = ImputationDiD().fit(data, "y", "unit", "time", "first", covariates)
+                    p = fit.pretrend_test()["p_value"]
+                return p, any("rounding" in str(w.message) for w in caught)
+
+            p, warned = joint(["z1", "z2"])
+            if noise:
+                assert not warned and p == pytest.approx(joint(["z1", "x"])[0], rel=1e-4)
+            else:
+                assert np.isnan(p) and warned
+
+    @pytest.mark.parametrize("gap", [None, 0.0, 1e-8, 4e-8, 1e-4])
+    def test_both_backends_choose_the_same_leads(self, gap, monkeypatch):
+        import diff_diff.linalg as linalg
+        import diff_diff.utils as utils
+
+        if not linalg.HAS_RUST_BACKEND:
+            pytest.skip("needs the Rust backend")
+        data, covariates = self._close_to_a_lead(gap or 0.0, cohorts=(4, 6, 8))
+        fit = {"covariates": covariates} if gap is not None else {}
+        rust = ImputationDiD().fit(data, *COLS, **fit).pretrend_test()
+        monkeypatch.setattr(linalg, "HAS_RUST_BACKEND", False)
+        monkeypatch.setattr(utils, "HAS_RUST_BACKEND", False)
+        python = ImputationDiD().fit(data, *COLS, **fit).pretrend_test()
+        for key in ("n_leads", "f_stat"):
+            assert rust[key] == pytest.approx(python[key], rel=1e-4, nan_ok=True)
+        left_out = [np.isnan(list(t["lead_coefficients"].values())) for t in (rust, python)]
+        assert (left_out[0] == left_out[1]).all()
+
+    def test_redundant_covariates_do_not_cost_a_lead(self):
+        data = _adopted_by_all((4, 6, 8, 0))
+        data["twice"] = 2000.0 * data.x
+        single = ImputationDiD().fit(data, *COLS, covariates=["x"]).pretrend_test()
+        double = ImputationDiD().fit(data, *COLS, covariates=["x", "twice"]).pretrend_test()
+        assert double["n_leads"] == single["n_leads"] == 6
+        assert double["f_stat"] == pytest.approx(single["f_stat"], rel=1e-8)
+
+    def test_no_lead_left(self):
+        """One cohort and nobody to compare it with: every lead is a period effect."""
+        result = ImputationDiD(rank_deficient_action="warn").fit(_adopted_by_all((4,)), *COLS)
+        test, messages = _recorded(result.pretrend_test)
+        assert np.isnan(test["f_stat"]) and np.isnan(test["p_value"])
+        assert test["n_leads"] == test["df"] == 0
+        assert set(test["lead_coefficients"]) == {-3, -2}
+        assert np.isnan(list(test["lead_coefficients"].values())).all()
+        assert len(messages) == 1
+        assert "No lead is left to test, so f_stat and p_value are NaN" in messages[0]
+
+    def test_one_unit_cohort(self):
+        """The rule on one cluster or unit on a side also holds for the leads kept."""
+        data = _adopted_by_all()
+        data = data[(data.cohort < 8) | (data.unit == 100)]
+        result = ImputationDiD().fit(data, *COLS)
+        test, messages = _recorded(result.pretrend_test)
+        assert test["n_leads"] == 4 and np.isnan(test["f_stat"]) and np.isnan(test["p_value"])
+        assert any(
+            "rests on a single unit" in m and "fewer leads (n_leads=)" in m for m in messages
+        )
+        assert np.isfinite(result.pretrend_test(2)["f_stat"])
+
+    def test_rank_deficient_action(self):
+        data = _adopted_by_all(n_waves=7)  # the last cohort is never seen treated
+        expected = ImputationDiD().fit(data, *COLS).pretrend_test()
+        silent = ImputationDiD(rank_deficient_action="silent").fit(data, *COLS)
+        test, messages = _recorded(silent.pretrend_test)
+        assert messages == [] and test["f_stat"] == expected["f_stat"]
+        error = ImputationDiD(rank_deficient_action="error").fit(data, *COLS)
+        # The message names event times, not columns of the solver, which sees a basis.
+        with pytest.raises(ValueError, match=r"rank-deficient.*event times \[-7, -6\]"):
+            error.pretrend_test()
+        assert np.isfinite(error.pretrend_test(4)["f_stat"])
+
+    def test_event_study_names_the_leads_left_out(self):
+        result = ImputationDiD(pretrends=True).fit(_adopted_by_all(), *COLS)
+        surface, messages = _recorded(lambda: result.aggregate("event_study"))
+        table = surface.to_dataframe().set_index("event_time")
+        left_out = [int(h) for h in table.index[table.att.isna()] if h < 0]
+        assert len(left_out) == 2
+        named = [m for m in messages if "left out" in m]
+        assert len(named) == 1 and f"event times {left_out} are left out" in named[0]
+        assert "relative to the leads left out" in named[0] and "joint" not in named[0]
+        assert not any("_lead_" in m or "Rank-deficient" in m for m in messages)
+
+    def test_summary_lists_the_leads_left_out(self):
+        result = ImputationDiD().fit(_adopted_by_all(), *COLS)
+        coefficients = result.pretrend_test()["lead_coefficients"]
+        left_out = ", ".join(str(h) for h, c in coefficients.items() if np.isnan(c))
+        assert f"Leads left out (not identified): {left_out}" in result.summary()
+        result.pretrend_test(4)
+        assert "Leads left out" not in result.summary()

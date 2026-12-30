@@ -1,0 +1,40 @@
+### Behavioral Changes
+- **`ImputationDiD`: which pre-treatment event times are left out when the data do not identify all** (#1228):
+  without never-treated units some leads are tied to each other. The covariates now come first, then the
+  leads from the one closest to the treatment backwards, so usually the earliest tied leads are left out.
+  Before, a pivoted QR chose, and with several ties (cohorts 4, 6 and 8, for example) the order of the rows
+  could change the choice.
+  - Single pre-treatment coefficients in `aggregate("event_study")` and `pretrend_test()` can therefore
+    differ from earlier versions in designs with leads left out. They are relative to those: a deviation
+    at an event time that stays appears there, one at an event time that is left out moves the
+    coefficients of the others. Size and sign depend on the design: with cohorts 4, 6 and 8 a jump of 1
+    at -6 shows as -1 at -4 and -2.
+  - The ATT, the post-treatment rows and the joint tests that gave a number do not change, except joint
+    tests with a covariate that equals or nearly equals a lead or a combination of leads.
+  - `n_leads` and `df` in the result of `pretrend_test()` count the leads tested, not the leads asked for.
+    The others stay in `lead_coefficients` as NaN, and `summary()` lists them.
+  - `rank_deficient_action="error"` also raises when a lead and the covariates are too close to collinear
+    to be told apart.
+
+### Fixed
+- **`ImputationDiD`: the order of the rows could change the pre-treatment coefficients**: in an example with
+  cohorts 4, 6 and 8 and a jump at event time -2, sorting the rows differently hid that coefficient and gave
+  significant ones of the opposite sign at -4 and -6.
+- **`ImputationDiD`: `pretrend_test()` with its default settings returned NaN when no unit is never
+  treated**: the data then do not identify every lead, and one left out made the test NaN. The test now uses
+  the leads that are identified. In the example of the issue (cohorts 4, 6 and 8 over 8 periods) p is
+  0.640 with 4 of 6 leads, as with `n_leads=4`. The same holds when a lead is absorbed by itself, as when
+  all untreated rows of a period belong to that lead. Fixes #1228.
+  - One warning names the leads left out, in the test and in `aggregate("event_study")`, instead of the
+    general one on a rank-deficient design with internal column names. It also says which coefficients are
+    relative to the leads left out.
+  - Without never-treated units no `n_leads` can detect a trend that is the same linear function of event
+    time in every cohort. It biases the ATT only if it stops or changes at treatment.
+- **`ImputationDiD`: leads that are collinear or nearly collinear with a covariate**: a covariate equal to a
+  lead could be dropped in favour of it, depending on its units, and the test then reported variation that
+  the covariate explains (p was 1e-30 or 0.63 for the same data). The lead is now left out, with a warning
+  that names both. With a covariate that nearly equals a lead the test could count a direction that the
+  solver had cut off (p 0.95 instead of 1e-72 in an example), and with a survey design it could be NaN in
+  one unit of the covariate and not in another. The fit now uses an orthonormal basis. If the outcome has
+  no noise, the SE of such a lead is recognized as rounding error (NaN, with the usual warning). If a lead adds
+  between 1e-9 and 1e-7 of its size to the covariates, all leads and the test are NaN, with a warning.

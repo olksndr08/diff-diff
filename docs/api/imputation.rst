@@ -148,7 +148,8 @@ come first, then the leads from the one closest to the treatment backwards; a le
 nothing to these is left out. So it is usually the earliest tied leads that are missing, and
 the order of the rows and the units of the covariates do not matter. ``pretrend_test()`` tests
 the others, and ``n_leads`` and ``df`` in its result count these. Its F statistic and p-value
-do not depend on which of the tied leads are left out.
+do not depend on which of the tied leads are left out. (With almost no noise in the outcome,
+about 1e-12 of its size, that can decide whether the test is withheld as rounding error.)
 
 The coefficients of single leads do, here and in the event study: they are relative to the
 leads left out, which count as zero, so do not read them as changes from the reference period

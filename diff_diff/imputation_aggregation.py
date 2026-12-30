@@ -36,9 +36,10 @@ from diff_diff._covariate_support import (
 from diff_diff._lone_clusters import ImputedSides, imputed_sides
 from diff_diff._working_names import _unused_names
 from diff_diff.linalg import _LSTSQ_CUTOFF, solve_ols
-from diff_diff.pretrends import _wald_refusal_reason
 from diff_diff.utils import (
+    ROUNDING_SE_RTOL,
     RoundingScreen,
+    _FixedEffectSystem,
     _identified_fe_levels,
     _iterative_fe_solve,
     _linked_through_untreated,
@@ -1768,7 +1769,7 @@ class _ImputationAggregationMixin:
                     )
                 raise np.linalg.LinAlgError("the covariance of the leads is not finite")
             self._require_full_rank_leads(
-                joint[1], cluster_var, cluster_ids, _sw_0_pt, _rs_full_pt, _o0_idx_pt
+                *joint[1:], cluster_var, cluster_ids, _sw_0_pt, _rs_full_pt, _o0_idx_pt
             )
             wald_stat = float(joint[0] @ np.linalg.solve(joint[1], joint[0]))
             f_stat = wald_stat / n_leads_actual
@@ -1793,18 +1794,23 @@ class _ImputationAggregationMixin:
 
     @staticmethod
     def _require_full_rank_leads(
-        V_gamma: np.ndarray,
+        V: np.ndarray,
+        noise: float,
         cluster_var: str,
         cluster_ids: np.ndarray,
         survey_weights_0: Optional[np.ndarray],
         resolved_survey: Any,
         omega_0_indices: Optional[np.ndarray],
     ) -> None:
-        """Warn and raise LinAlgError when the joint test of the leads is undefined."""
+        """Warn and raise LinAlgError when the joint test of the leads is undefined.
+
+        ``V`` is their covariance in an orthonormal basis, so its eigenvalues do not depend on
+        which of the tied leads are left out. A SE up to ``noise`` is rounding error.
+        """
         from diff_diff.linalg import effective_cluster_count
         from diff_diff.survey import _design_variance_rank
 
-        k = len(V_gamma)
+        k = len(V)
         if resolved_survey is None:
             n_groups = effective_cluster_count(cluster_ids, survey_weights_0)
             max_rank = n_groups - 1  # the scores sum to zero over the clusters
@@ -1818,18 +1824,16 @@ class _ImputationAggregationMixin:
                 if resolved_survey.strata is not None:
                     level += f" in {resolved_survey.n_strata} strata"
 
-        reason = _wald_refusal_reason(V_gamma)
-        # Variances that are rounding error themselves can hide the singularity from the
-        # correlations. The coefficients are in an orthonormal basis, so they share one scale.
-        if reason is None:
-            max_rank = min(max_rank, int(np.linalg.matrix_rank(V_gamma, hermitian=True)))
-        if reason is None and k > max_rank:
-            reason = (
-                f"the covariance of the {k} tested pre-period coefficients is singular "
-                f"(rank {max_rank} at most)"
-            )
-        if reason is None:
+        # Singular ones reach 2e-16 of the largest; at 1e-14 F still has two correct digits.
+        spread = np.linalg.eigvalsh(V)
+        limit = max(max(1e-14, k * np.finfo(float).eps) * spread[-1], noise**2)
+        max_rank = min(max_rank, int((spread > limit).sum()))
+        if k <= max_rank:
             return
+        reason = (
+            f"the covariance of the {k} tested pre-period coefficients is singular "
+            f"(rank {max_rank} of {k} at most)"
+        )
         warnings.warn(
             f"ImputationDiD: the joint pre-trend test is undefined: {reason}. The variance "
             f"is based on {level}. f_stat and p_value are NaN; the coefficients of the "
@@ -1861,7 +1865,9 @@ class _ImputationAggregationMixin:
         lone: Optional[ImputedSides] = None,
         screen: Optional[RoundingScreen] = None,
         joint_test: bool = False,
-    ) -> Tuple[Dict[int, Dict[str, Any]], np.ndarray, np.ndarray, Tuple[np.ndarray, np.ndarray]]:
+    ) -> Tuple[
+        Dict[int, Dict[str, Any]], np.ndarray, np.ndarray, Tuple[np.ndarray, np.ndarray, float]
+    ]:
         """
         Compute pre-period lead coefficients via within-transformed OLS (Test 1).
 
@@ -1888,7 +1894,8 @@ class _ImputationAggregationMixin:
         V_gamma : ndarray
             Sub-VCV matrix for lead coefficients.
         joint : tuple of ndarray
-            Coefficients and VCV of the same leads in an orthonormal basis, for the joint test.
+            Coefficients and VCV of the same leads in an orthonormal basis, for the joint test,
+            and the size up to which a SE there is rounding error.
         """
         rel_time_0 = np.where(
             ~df_0[(working_cols or _IMP_WORKING_COLS)["never_treated"]],
@@ -1934,6 +1941,16 @@ class _ImputationAggregationMixin:
             # (REGISTRY "Absorbed Fixed Effects with Survey Weights").
             rescaled_pass=True,
         )
+        # The iterations stop with a residue that grows as units and periods are linked more
+        # weakly. A lead that others explain must not look identified because of it.
+        codes, levels = zip(*(pd.factorize(df_0[g]) for g in (time, unit)))
+        system = _FixedEffectSystem(
+            list(codes), [len(found) for found in levels], survey_weights_0, 10_000
+        )
+        for col in [outcome, *all_x_cols]:
+            exact = system.remove(demeaned[col].to_numpy(dtype=np.float64))
+            if exact is not None:
+                demeaned[col] = exact
         # FE-spanned regressors demean to numerical junk, not exact zero;
         # snap them so rank handling drops them deterministically (NaN
         # coefficient for that horizon) instead of the junk direction
@@ -1981,11 +1998,12 @@ class _ImputationAggregationMixin:
             names = pre_rel_times, list(covariates or [])
             reason = consequence = ""
             if unclear:
-                weak = np.abs(vt_design[s_design <= _LSTSQ_CUTOFF])
+                weak = vt_design[s_design <= _LSTSQ_CUTOFF]  # with signs: terms may cancel
                 share = np.zeros((len(weak), r.shape[1]))
-                share[:, kept_idx] = weak[:, -n_kept:] / weak[:, -n_kept:].max()
-                share[:, k:] = np.abs(weak[:, :-n_kept] @ vt[strong])
-                reason, consequence = self._not_separable((share > 1e-3).any(axis=0), *names)
+                share[:, kept_idx] = weak[:, -n_kept:] / np.abs(weak[:, -n_kept:]).max()
+                share[:, k:] = weak[:, :-n_kept] @ vt[strong]
+                part = (np.abs(share) > 1e-3).any(axis=0)
+                reason, consequence = self._not_separable(part, *names)
             else:
                 redundant = (size[k:] > 0) & (np.abs(vt[~strong]) > 1e-3).any(axis=0)
                 if n_kept < k or redundant.any():
@@ -2059,7 +2077,7 @@ class _ImputationAggregationMixin:
                 effects,
                 np.full(len(pre_rel_times), np.nan),
                 np.full((len(pre_rel_times), len(pre_rel_times)), np.nan),
-                (np.empty(0), np.empty((0, 0))),
+                (np.empty(0), np.empty((0, 0)), 0.0),
             )
 
         coefficients = result[0]
@@ -2171,8 +2189,9 @@ class _ImputationAggregationMixin:
         net = outcome_scale([y_dm[root_w > 0]])
         # A design close to collinear leaves rounding error in the residuals too, relative to
         # the outcome net of the fixed effects
-        if level and net:
-            magnified *= max(1.0, net / level / smallest)
+        rounding_factor = max(1.0, net / level / smallest) if level and net else 1.0
+        magnified *= rounding_factor
+        noise = ROUNDING_SE_RTOL * (level or 0.0) * rounding_factor
         own = RoundingScreen(level)
         plain = {h: {**effects[h], "se": effects[h]["se"] / m} for h, m in zip(effects, magnified)}
         rounding = own.rows(plain, "event")
@@ -2189,7 +2208,7 @@ class _ImputationAggregationMixin:
         for col in lead_cols:
             df_0.drop(columns=col, inplace=True)
 
-        return effects, gamma, V_gamma, joint
+        return effects, gamma, V_gamma, (*joint, noise)
 
     @staticmethod
     def _not_separable(

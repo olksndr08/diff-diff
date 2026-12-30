@@ -39,3 +39,8 @@
   no noise, the SE of such a lead is recognized as rounding error (NaN, with the usual warning). If leads
   and covariates together are too close to collinear (smallest singular value of the scaled design at most
   1e-7), all leads and the test are NaN, with a warning. The order of the covariates does not matter.
+- **`ImputationDiD`: joint pre-trend test in panels whose units and periods are linked weakly**, such as
+  rotating panels: the unit and period effects are now removed exactly in the regression of the leads.
+  Before, what the iterations left of a lead that the data do not identify could count as information.
+- **`ImputationDiD`: when the covariance of the leads counts as singular** no longer depends on which of the
+  tied leads are left out. Single directions with a much smaller variance than the others are now tested.

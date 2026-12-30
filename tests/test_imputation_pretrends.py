@@ -720,8 +720,8 @@ class TestJointTestNeedsAFullRankCovariance:
 
         def rescaled(self, *args, **kwargs):
             # The test uses the coefficients in the orthonormal basis, the last ones.
-            *rows, (beta, vcov) = original(self, *args, **kwargs)
-            return *rows, (beta * scale, vcov * np.outer(scale, scale))
+            *rows, (beta, vcov, noise) = original(self, *args, **kwargs)
+            return *rows, (beta * scale, vcov * np.outer(scale, scale), noise)
 
         monkeypatch.setattr(_ImputationAggregationMixin, "_compute_lead_coefficients", rescaled)
         assert result.pretrend_test(5)["f_stat"] == pytest.approx(expected["f_stat"], rel=1e-6)
@@ -860,11 +860,11 @@ class TestJointTestNeedsAFullRankCovariance:
             np.flatnonzero(untreated),
         )
         check = _ImputationAggregationMixin._require_full_rank_leads
-        check(np.eye(rank), "unit", None, *design_rows)
+        check(np.eye(rank), 0.0, "unit", None, *design_rows)
         if case != "no PSUs":
-            with pytest.warns(UserWarning, match=f"rank {rank} at most.* 6 PSUs"):
+            with pytest.warns(UserWarning, match=f"rank {rank} of {rank + 1} at most.* 6 PSUs"):
                 with pytest.raises(np.linalg.LinAlgError):
-                    check(np.eye(rank + 1), "unit", None, *design_rows)
+                    check(np.eye(rank + 1), 0.0, "unit", None, *design_rows)
             with pytest.warns(UserWarning, match="joint pre-trend test is undefined"):
                 test = result.pretrend_test(rank + 1)
             assert np.isnan(test["f_stat"]) and np.isnan(test["p_value"])
@@ -924,7 +924,7 @@ class TestJointTestNeedsAFullRankCovariance:
                 test = result.pretrend_test()
             assert test["n_leads"] == 4
             assert np.isfinite(test["f_stat"]) == np.isfinite(test["p_value"]) == defined
-            singular = [w for w in caught if "numerically singular" in str(w.message)]
+            singular = [w for w in caught if "is singular" in str(w.message)]
             assert len(singular) == (0 if defined else 1)
 
 
@@ -1448,6 +1448,92 @@ class TestLeadsThatTheDataDoNotIdentify:
             if contrast < 1e9:  # above it the lead is lost in the covariates, as documented
                 assert np.isnan(tests[0]["lead_coefficients"][-2])
 
+    @pytest.mark.parametrize("order", [("near", "other"), ("other", "near")])
+    @pytest.mark.parametrize("sign", [1.0, -1.0])
+    def test_the_warning_names_the_covariate_that_is_close(self, sign, order):
+        """``other`` shares variation with the lead too, but does not nearly equal it."""
+        data, _ = self._close_to_a_lead(1e-8)
+        data["near"] = sign * data["z"]
+        lead = (data.year - data.cohort).where(data.cohort > 0) == -2
+        data["other"] = lead + np.random.default_rng(3).normal(size=len(data))
+        result = ImputationDiD().fit(data, *COLS, covariates=list(order))
+        with pytest.warns(UserWarning, match=r"times \[-2\] and covariate\(s\) \['near'\] are"):
+            assert np.isnan(result.pretrend_test()["p_value"])
+
+    @pytest.mark.parametrize("weighted", [False, True])
+    @pytest.mark.parametrize("covariates", [None, ["x"]])
+    def test_tied_leads_in_a_rotating_panel(self, covariates, weighted):
+        """236 units in two consecutive periods each. Demeaning by turns converges slowly
+        there, and what it left of a tied lead made the whole design look nearly singular."""
+        rows = [
+            (100 * start + 10000 * cohort + i, start + later, cohort)
+            for cohort, starts in ((11, 10), (21, 20), (31, 29))
+            for start in range(1, starts + 1)
+            for i in range(4)
+            for later in (0, 1)
+        ]
+        d = pd.DataFrame(rows, columns=["unit", "year", "cohort"])
+        rng = np.random.default_rng(0)
+        d["y"], d["x"] = rng.normal(size=len(d)), rng.normal(size=len(d))
+        d["w"] = rng.uniform(0.5, 2.0, d.unit.nunique())[pd.factorize(d.unit)[0]]
+        survey = {"survey_design": SurveyDesign(weights="w", psu="unit")} if weighted else {}
+        result = ImputationDiD(pretrends=True).fit(d, *COLS, covariates=covariates, **survey)
+        test = result.pretrend_test()
+        kept = [h for h, c in test["lead_coefficients"].items() if np.isfinite(c)]
+        assert kept == list(range(-20, -1)) and test["n_leads"] == 19
+        assert np.isfinite(_table(result).loc[kept, ["att", "se"]].astype(float)).all(None)
+
+        # The same regression with a dummy for every unit and period
+        rows_0 = d[d.year < d.cohort]
+        since = rows_0.year - rows_0.cohort
+        root_w = np.sqrt(rows_0.w.to_numpy()) if weighted else np.ones(len(rows_0))
+        fixed = [pd.get_dummies(rows_0[c], dtype=float) for c in ("unit", "year")]
+        fixed += [rows_0[covariates or []]]
+        fixed = np.column_stack(fixed) * root_w[:, None]
+        u, s, _ = np.linalg.svd(fixed, full_matrices=False)
+        u = u[:, s > 1e-10 * s[0]]
+        leads = np.column_stack([since == h for h in kept]) * root_w[:, None]
+        q = np.linalg.qr(leads - u @ (u.T @ leads))[0]
+        y = rows_0.y.to_numpy() * root_w
+        beta = q.T @ y
+        e = y - u @ (u.T @ y) - q @ beta
+        scores = pd.DataFrame(q * e[:, None]).groupby(rows_0.unit.to_numpy()).sum().to_numpy()
+        n, n_units = len(rows_0), len(scores)
+        factor = d.unit.nunique() / (d.unit.nunique() - 1)
+        if not weighted:  # unit effects are nested in the clusters
+            n_columns = u.shape[1] - n_units + 1 + len(kept)
+            factor = n_units / (n_units - 1) * (n - 1) / (n - n_columns)
+        expected = beta @ np.linalg.solve(factor * scores.T @ scores, beta) / len(kept)
+        assert test["f_stat"] == pytest.approx(expected, rel=1e-8)
+
+    @pytest.mark.parametrize("noise", [1e-2, 1e-5, 1e-6, 0.0])
+    def test_variance_check_whichever_lead_is_left_out(self, noise, monkeypatch):
+        """Shocks of one cohort move one direction of the leads far more than the others."""
+        import diff_diff.imputation_aggregation as module
+
+        rng = np.random.default_rng(0)
+        d = pd.DataFrame(
+            [(u, t, (4, 6, 8)[u % 3]) for u in range(120) for t in range(1, 9)],
+            columns=["unit", "year", "cohort"],
+        )
+        shock = rng.normal(size=120)[d.unit] * (d.cohort == 8)
+        d["y"] = shock * d.year.map({1: 1.0, 3: -1.0}).fillna(0) + noise * rng.normal(size=len(d))
+        result = ImputationDiD().fit(d, *COLS)
+        select, leads, tests = module._independent_leads, list(range(-7, -1)), []
+        for pair in ((-7, -6), (-7, -4), (-6, -4), (-7, -2)):
+            last = [leads.index(h) for h in pair]
+
+            def pair_last(r, basis, order, _last=last):
+                return select(r, basis, [j for j in order if j not in _last] + _last)
+
+            monkeypatch.setattr(module, "_independent_leads", pair_last)
+            test, messages = _recorded(result.pretrend_test)
+            assert [h for h, c in test["lead_coefficients"].items() if np.isnan(c)] == list(pair)
+            assert any("is singular" in m for m in messages) == (noise == 0)
+            tests.append(test["f_stat"])
+        assert np.isnan(tests).all() if noise == 0 else np.isfinite(tests).all()
+        assert tests == pytest.approx([tests[0]] * 4, rel=1e-3, nan_ok=True)
+
     @pytest.mark.parametrize("cohorts, n_tested", [((4, 6, 8, 0), 5), ((4, 6, 8), 3)])
     def test_the_two_limits(self, cohorts, n_tested):
         """At rounding level a lead is tied to the covariate, as if they were equal."""
@@ -1577,7 +1663,7 @@ class TestLeadsThatTheDataDoNotIdentify:
         for seed in (None, 0, 1):
             rows = data if seed is None else data.sample(frac=1, random_state=seed)
             result = ImputationDiD(pretrends=True).fit(rows, *COLS)
-            with pytest.warns(UserWarning, match="singular .rank 1 at most"):
+            with pytest.warns(UserWarning, match=r"singular .rank 1 of \d+ at most"):
                 test = result.pretrend_test()
             assert test["n_leads"] == 2
             assert np.isnan(test["f_stat"]) and np.isnan(test["p_value"])

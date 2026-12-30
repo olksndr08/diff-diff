@@ -1198,14 +1198,14 @@ class TestLeadsThatTheDataDoNotIdentify:
         init, fit = self.DESIGNS[name]
         result = ImputationDiD(**init).fit(data, *COLS, **fit)
         expected = result.pretrend_test()
-        select, seen = module._independent_columns, set()
+        select, seen = module._independent_leads, set()
         for pair in itertools.combinations(range(6), 2):
 
-            def pair_last(X, order, limit, _pair=pair):
-                return select(X, [j for j in order if j not in _pair] + list(_pair), limit)
+            def pair_last(r, basis, order, _pair=pair):
+                return select(r, basis, [j for j in order if j not in _pair] + list(_pair))
 
             # The rule goes back from the treatment; here the pair comes last instead.
-            monkeypatch.setattr(module, "_independent_columns", pair_last)
+            monkeypatch.setattr(module, "_independent_leads", pair_last)
             test = result.pretrend_test()
             assert test["n_leads"] == 4
             assert test["f_stat"] == pytest.approx(expected["f_stat"], rel=1e-8)
@@ -1345,13 +1345,12 @@ class TestLeadsThatTheDataDoNotIdentify:
 
     @pytest.mark.parametrize("name", ["plain", "cluster", "survey", "bootstrap"])
     @pytest.mark.parametrize("cohorts", [(4, 6, 8, 0), (4, 6, 8)])
-    @pytest.mark.parametrize("gap, two_covariates", [(1e-4, False), (4e-8, False), (4e-8, True)])
+    @pytest.mark.parametrize("gap, two_covariates", [(1e-4, False), (2e-7, False), (2e-7, True)])
     def test_covariates_close_to_a_lead(self, gap, two_covariates, cohorts, name):
         """The leads stand for x here, so the test must reject, whatever the units of z.
 
-        At 4e-8 the results were NaN while the fit used the covariates and leads
-        themselves, whose smallest direction the solver cut off. It now uses an
-        orthonormal basis, so what counts is what the lead adds to the covariates.
+        At 2e-7 the design is just clear of the solver's cutoff. The fit uses an
+        orthonormal basis, so the solver drops no direction of it.
         """
         init, fit = self.DESIGNS.get(name, ({"n_bootstrap": 20, "seed": 1}, {}))
         tests = []
@@ -1377,9 +1376,14 @@ class TestLeadsThatTheDataDoNotIdentify:
     @pytest.mark.parametrize("scale", [1e-3, 1.0, 1e3])
     @pytest.mark.parametrize("name", ["plain", "cluster", "survey", "bootstrap"])
     @pytest.mark.parametrize("cohorts", [(4, 6, 8, 0), (4, 6, 8)])
-    def test_no_inference_if_a_lead_cannot_be_told_apart(self, cohorts, name, scale):
-        """The lead at -2 adds more than rounding and less than the solver resolves."""
-        data, covariates = self._close_to_a_lead(1e-8, scale, cohorts)
+    @pytest.mark.parametrize("gap", [1e-8, 4e-8])
+    def test_no_inference_if_a_lead_cannot_be_told_apart(self, gap, cohorts, name, scale):
+        """The lead at -2 adds more than rounding and the design is below the cutoff.
+
+        At 4e-8 the lead adds slightly more than 1e-7 of its size, but the smallest
+        singular value of the whole design is below that.
+        """
+        data, covariates = self._close_to_a_lead(gap, scale, cohorts)
         init, fit = self.DESIGNS.get(name, ({"n_bootstrap": 20, "seed": 1}, {}))
 
         def rows_and_test():
@@ -1402,6 +1406,47 @@ class TestLeadsThatTheDataDoNotIdentify:
         after = np.isfinite(_table(plain)["se"].astype(float)) & (table.index >= 0)
         assert after.any() and np.isfinite(result.att) and np.isfinite(result.se)
         assert np.isfinite(table.loc[after, ["att", "se"]].to_numpy(dtype=float)).all()
+        assert "Leads without a coefficient: -7, -6" in result.summary()
+
+    @pytest.mark.parametrize("noise", [0.0, 1.0])
+    def test_a_combination_of_leads_and_a_covariate_that_nearly_vanishes(self, noise):
+        """Each lead adds more than the limit on its own, all columns together do not."""
+        d = pd.DataFrame([(u, t) for u in range(80) for t in range(1, 6)], columns=["unit", "year"])
+        d["cohort"] = 4 * (d.unit < 40)
+        x = (-1.0) ** (d.unit + 1) * d.year.map({1: 1, 2: 0, 3: -1, 4: 0, 5: 0})
+        treated = d.cohort > 0
+        d["z"] = 1e8 * (treated & (d.year == 2)) + 1e4 * (treated & (d.year == 1)) + x
+        d["y"] = x + noise * np.random.default_rng(0).normal(size=len(d))
+        result = ImputationDiD(pretrends=True).fit(d, *COLS, covariates=["z"])
+        for surface in (result.pretrend_test, lambda: _table(result)):
+            with pytest.warns(UserWarning, match=r"event times \[-2\] and covariate.*told apart"):
+                surface()
+        test = result.pretrend_test()
+        assert np.isnan(
+            [test["f_stat"], test["p_value"], *test["lead_coefficients"].values()]
+        ).all()
+        assert _table(result).loc[[-3, -2], ["att", "se", "p_value"]].isna().all(axis=None)
+
+    @pytest.mark.parametrize("contrast", [3e6, 3e5, 1e9])
+    def test_order_of_the_covariates(self, contrast):
+        """a and b span the lead at -2. The contrast 3e6 is at the solver's cutoff, where
+        the first covariate taken decided whether the others added anything."""
+        d = pd.DataFrame([(u, t) for u in range(80) for t in range(1, 7)], columns=["unit", "year"])
+        d["cohort"] = 5 * (d.unit < 40)
+        x = (-1.0) ** d.unit * d.year.map({1: 1, 2: 1, 3: -1, 4: -1, 5: 0, 6: 0})
+        lead = 1.0 * ((d.cohort > 0) & (d.year == 3))
+        d["a"], d["b"], d["c"] = contrast * x + lead, contrast * x - lead, contrast / 2 * x
+        d["y"] = lead + 0.25 * np.random.default_rng(0).normal(size=len(d))
+        for n_leads in (1, None):
+            tests = [
+                ImputationDiD().fit(d, *COLS, covariates=list(order)).pretrend_test(n_leads)
+                for order in itertools.permutations("abc")
+            ]
+            for test in tests:
+                assert test["n_leads"] == tests[0]["n_leads"]
+                assert test["f_stat"] == pytest.approx(tests[0]["f_stat"], rel=1e-6, nan_ok=True)
+            if contrast < 1e9:  # above it the lead is lost in the covariates, as documented
+                assert np.isnan(tests[0]["lead_coefficients"][-2])
 
     @pytest.mark.parametrize("cohorts, n_tested", [((4, 6, 8, 0), 5), ((4, 6, 8), 3)])
     def test_the_two_limits(self, cohorts, n_tested):
@@ -1540,8 +1585,8 @@ class TestLeadsThatTheDataDoNotIdentify:
 
     @pytest.mark.parametrize("name", ["plain", "cluster", "survey"])
     def test_exact_fit_with_a_covariate_close_to_a_lead(self, name):
-        """The way back from the basis magnifies rounding error 1e7 times; it stays that."""
-        data, covariates = self._close_to_a_lead(4e-8, cohorts=(4, 6, 8, 0))
+        """The way back from the basis magnifies rounding error over 1e6 times; it stays that."""
+        data, covariates = self._close_to_a_lead(2e-7, cohorts=(4, 6, 8, 0))
         since = (data.year - data.cohort).where(data.cohort > 0)
         data["y"] = data.unit % 3 + 2.0 * data.year + (since >= 0) + (since == -2)
         init, fit = self.DESIGNS.get(name, ({}, {}))
@@ -1661,6 +1706,6 @@ class TestLeadsThatTheDataDoNotIdentify:
         result = ImputationDiD().fit(_adopted_by_all(), *COLS)
         coefficients = result.pretrend_test()["lead_coefficients"]
         left_out = ", ".join(str(h) for h, c in coefficients.items() if np.isnan(c))
-        assert f"Leads left out (not identified): {left_out}" in result.summary()
+        assert f"Leads without a coefficient: {left_out}" in result.summary()
         result.pretrend_test(4)
-        assert "Leads left out" not in result.summary()
+        assert "Leads without" not in result.summary()

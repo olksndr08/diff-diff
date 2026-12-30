@@ -158,9 +158,9 @@ coefficients of the leads that stay. Size and sign follow from how the lead left
 on them and on the covariates. With cohorts treated in periods 4, 6 and 8 and no covariates, a
 jump of 1 at event time -6 shows as -1 at -4 and -2; in other designs the sign can be the same.
 
-If a lead and the covariates are too close to collinear to be told apart (it adds between 1e-9
-and 1e-7 of its size), all leads and the test are NaN, with a warning that names them. A
-smaller difference counts as none. With ``rank_deficient_action="silent"`` the results are the
+If a lead and the covariates are too close to collinear to be told apart (the smallest singular
+value of the scaled design is at most 1e-7), all leads and the test are NaN, with a warning
+that names them. A lead that adds less than 1e-9 of its size counts as collinear. With ``rank_deficient_action="silent"`` the results are the
 same without these warnings; with ``"error"`` a ``ValueError`` is raised in both cases.
 
 .. warning::

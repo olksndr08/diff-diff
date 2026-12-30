@@ -34,7 +34,8 @@
   lead could be dropped in favour of it, depending on its units, and the test then reported variation that
   the covariate explains (p was 1e-30 or 0.63 for the same data). The lead is now left out, with a warning
   that names both. With a covariate that nearly equals a lead the test could count a direction that the
-  solver had cut off (p 0.95 instead of 1e-72 in an example), and with a survey design it could be NaN in
+  solver had cut off (p 0.95 where 1e-72 is right in an example, now NaN with a warning), and with a survey design it could be NaN in
   one unit of the covariate and not in another. The fit now uses an orthonormal basis. If the outcome has
-  no noise, the SE of such a lead is recognized as rounding error (NaN, with the usual warning). If a lead adds
-  between 1e-9 and 1e-7 of its size to the covariates, all leads and the test are NaN, with a warning.
+  no noise, the SE of such a lead is recognized as rounding error (NaN, with the usual warning). If leads
+  and covariates together are too close to collinear (smallest singular value of the scaled design at most
+  1e-7), all leads and the test are NaN, with a warning. The order of the covariates does not matter.

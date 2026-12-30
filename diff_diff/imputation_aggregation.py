@@ -191,26 +191,22 @@ _IMP_WORKING_COLS: Dict[str, str] = {
 _TIED_LEAD = 1e-9
 
 
-def _independent_columns(
-    X: np.ndarray, order: Sequence[int], limit: np.ndarray
-) -> Tuple[np.ndarray, np.ndarray]:
-    """Orthonormal basis of the columns of ``X``, and what each adds to those before it.
+def _independent_leads(
+    r: np.ndarray, basis: np.ndarray, order: Sequence[int]
+) -> Tuple[List[int], np.ndarray]:
+    """The columns of ``r`` (of length 1) that add a direction, and ``basis`` with these.
 
-    The columns are taken in the given order. One that adds more than its ``limit``, relative
-    to its size, joins the basis.
+    The columns are taken in the given order; ``basis`` is orthonormal.
     """
-    size = np.linalg.norm(X, axis=0)
-    q, r = np.linalg.qr(X / np.where(size > 0, size, 1.0))  # r has the geometry of X
-    adds = np.zeros(X.shape[1])
-    basis = np.empty((len(r), 0))
+    kept = []
     for j in order:
         rest = r[:, j]
         for _ in range(2):
             rest = rest - basis @ (basis.T @ rest)
-        adds[j] = np.linalg.norm(rest)
-        if adds[j] > limit[j]:
-            basis = np.column_stack([basis, rest / adds[j]])
-    return q @ basis, adds
+        if np.linalg.norm(rest) > _TIED_LEAD:
+            kept.append(j)
+            basis = np.column_stack([basis, rest / np.linalg.norm(rest)])
+    return kept, basis
 
 
 class _ImputationAggregationMixin:
@@ -1963,36 +1959,51 @@ class _ImputationAggregationMixin:
         y_dm = demeaned[outcome].to_numpy(dtype=np.float64)
         X_dm = demeaned[all_x_cols].to_numpy(dtype=np.float64)
         root_w = np.ones(len(X_dm)) if survey_weights_0 is None else np.sqrt(survey_weights_0)
-        # The covariates belong to the model of the untreated outcome, so they come first. Then
-        # the leads, the closest to the treatment first: of tied leads the later ones stay,
-        # whatever the row order and the units.
+        # The covariates belong to the model of the untreated outcome, so they come first: all
+        # their directions above the solver's cutoff. Then the leads, the closest to the
+        # treatment first: of tied leads the later ones stay. None of this depends on the row
+        # order, the order of the covariates or the units.
         Xw = X_dm * root_w[:, None]
         k = len(lead_cols)
-        order = [*range(k, Xw.shape[1]), *reversed(range(k))]
-        limit = np.where(np.arange(Xw.shape[1]) < k, _TIED_LEAD, _LSTSQ_CUTOFF)
-        basis, adds = _independent_columns(Xw, order, limit)
-        in_basis = adds > limit
-        n_kept = int(in_basis[:k].sum())
-        # Between the two limits a lead is neither tied nor told apart from the other columns.
-        unclear = in_basis & (adds <= _LSTSQ_CUTOFF)
-        lost = ~in_basis
-        lost[k:] &= np.any(Xw[:, k:] != 0, axis=0)  # an absorbed covariate is reported above
-        tell = self.rank_deficient_action != "silent" and root_w.any()
-        if tell and (unclear.any() or lost.any()):
+        size = np.linalg.norm(Xw, axis=0)
+        q, r = np.linalg.qr(Xw / np.where(size > 0, size, 1.0))  # r has the geometry of Xw
+        u, s, vt = np.linalg.svd(r[:, k:], full_matrices=False)
+        strong = s > _LSTSQ_CUTOFF
+        kept_idx, basis = _independent_leads(r[:, :k], u[:, strong], range(k - 1, -1, -1))
+        n_kept = len(kept_idx)
+        design = np.column_stack([r[:, k:] @ vt[strong].T, r[:, kept_idx]])
+        _, s_design, vt_design = np.linalg.svd(design, full_matrices=False)
+        # The smallest one is what the whole design leaves of a column. Rounding error is
+        # divided by it, and at the cutoff the leads cannot be told apart from the rest.
+        smallest = s_design.min(initial=1.0)
+        unclear = n_kept > 0 and smallest <= _LSTSQ_CUTOFF
+        if self.rank_deficient_action != "silent" and root_w.any():
             names = pre_rel_times, list(covariates or [])
-            if unclear.any():
-                reason, consequence = self._not_separable(Xw, in_basis, unclear, *names)
+            reason = consequence = ""
+            if unclear:
+                weak = np.abs(vt_design[s_design <= _LSTSQ_CUTOFF])
+                share = np.zeros((len(weak), r.shape[1]))
+                share[:, kept_idx] = weak[:, -n_kept:] / weak[:, -n_kept:].max()
+                share[:, k:] = np.abs(weak[:, :-n_kept] @ vt[strong])
+                reason, consequence = self._not_separable((share > 1e-3).any(axis=0), *names)
             else:
-                reason, consequence = self._left_out(
-                    Xw,
-                    in_basis,
-                    *names,
-                    has_never_treated=bool(np.isnan(rel_time_0[root_w > 0]).any()),
-                    joint_test=joint_test,
-                )
-            if self.rank_deficient_action == "error":
+                redundant = (size[k:] > 0) & (np.abs(vt[~strong]) > 1e-3).any(axis=0)
+                if n_kept < k or redundant.any():
+                    reason, consequence = self._left_out(
+                        r,
+                        kept_idx,
+                        redundant,
+                        *names,
+                        has_never_treated=bool(np.isnan(rel_time_0[root_w > 0]).any()),
+                        joint_test=joint_test,
+                    )
+            if reason and self.rank_deficient_action == "error":
                 raise ValueError(f"The regression of the leads is rank-deficient. {reason}")
-            warnings.warn(f"{reason} {consequence}".strip(), UserWarning, stacklevel=3)
+            if reason:
+                warnings.warn(f"{reason} {consequence}".strip(), UserWarning, stacklevel=3)
+        # From coefficients in the basis back to those of the scaled columns
+        back = np.linalg.inv(basis.T @ design)[-n_kept:, -n_kept:]
+        basis = q @ basis
         X_dm = np.divide(
             basis, root_w[:, None], out=np.zeros_like(basis), where=root_w[:, None] > 0
         )
@@ -2018,7 +2029,7 @@ class _ImputationAggregationMixin:
                 weights=survey_weights_0,
             )
         try:
-            if unclear.any() or not n_kept:
+            if unclear or not n_kept:
                 raise np.linalg.LinAlgError("no lead to estimate")
             result = solve_ols(
                 X_dm,
@@ -2074,18 +2085,16 @@ class _ImputationAggregationMixin:
 
             vcov = compute_survey_vcov(X_full, res_full, resolved_survey_full)
 
-        # From the basis back to the leads: the last n_kept columns of the basis belong to
-        # the kept leads, closest first.
+        # The last n_kept columns of the basis belong to the kept leads, closest first.
         joint = coefficients[-n_kept:], vcov[-n_kept:, -n_kept:]
-        kept_idx = np.flatnonzero(in_basis[:k])
-        back = np.linalg.inv(basis[:, -n_kept:].T @ Xw[:, kept_idx])
+        to_leads = back / size[kept_idx, None]
         gamma = np.full(k, np.nan)
         V_gamma = np.full((k, k), np.nan)
-        gamma[kept_idx] = back @ joint[0]
-        V_gamma[np.ix_(kept_idx, kept_idx)] = back @ joint[1] @ back.T
+        gamma[kept_idx] = to_leads @ joint[0]
+        V_gamma[np.ix_(kept_idx, kept_idx)] = to_leads @ joint[1] @ to_leads.T
         # How much that magnifies an SE, and rounding error with it (1 for an orthogonal lead)
         magnified = np.ones(k)
-        magnified[kept_idx] = np.linalg.norm(back, axis=1) * np.linalg.norm(Xw[:, kept_idx], axis=0)
+        magnified[kept_idx] = np.linalg.norm(back, axis=1)
 
         lead_ses = np.sqrt(np.maximum(np.diag(V_gamma), 0.0))
 
@@ -2160,10 +2169,10 @@ class _ImputationAggregationMixin:
             y_0 = y_0[survey_weights_0 > 0]
         level = outcome_scale([y_0])
         net = outcome_scale([y_dm[root_w > 0]])
-        # Covariates close to collinear with each other leave rounding error in the residuals
-        # too, relative to the outcome net of the fixed effects
-        if level and net and in_basis[k:].any():
-            magnified *= max(1.0, net / level / adds[k:][in_basis[k:]].min())
+        # A design close to collinear leaves rounding error in the residuals too, relative to
+        # the outcome net of the fixed effects
+        if level and net:
+            magnified *= max(1.0, net / level / smallest)
         own = RoundingScreen(level)
         plain = {h: {**effects[h], "se": effects[h]["se"] / m} for h, m in zip(effects, magnified)}
         rounding = own.rows(plain, "event")
@@ -2184,19 +2193,10 @@ class _ImputationAggregationMixin:
 
     @staticmethod
     def _not_separable(
-        X: np.ndarray,
-        kept: np.ndarray,
-        unclear: np.ndarray,
-        leads: List[int],
-        covariates: List[str],
+        named: np.ndarray, leads: List[int], covariates: List[str]
     ) -> Tuple[str, str]:
         """Name the leads and covariates that are too close to collinear, and the result."""
         k = len(leads)
-        X = X / np.where(X.any(axis=0), np.linalg.norm(X, axis=0), 1.0)
-        others = kept & ~unclear
-        named = unclear.copy()
-        shares = np.linalg.lstsq(X[:, others], X[:, unclear], rcond=None)[0]
-        named[others] = (np.abs(shares) > 1e-3).any(axis=1)
         what = f"event times {[h for h, n in zip(leads, named) if n]}"
         if named[k:].any():
             what += f" and covariate(s) {[c for c, n in zip(covariates, named[k:]) if n]}"
@@ -2209,8 +2209,9 @@ class _ImputationAggregationMixin:
 
     @staticmethod
     def _left_out(
-        X: np.ndarray,
-        kept: np.ndarray,
+        r: np.ndarray,
+        kept: List[int],
+        redundant: np.ndarray,
         leads: List[int],
         covariates: List[str],
         *,
@@ -2219,19 +2220,19 @@ class _ImputationAggregationMixin:
     ) -> Tuple[str, str]:
         """Name the leads (and covariates) that are not identified, and what follows.
 
-        ``X`` holds the leads and the covariates net of unit and period effects, ``kept``
-        the columns in the regression.
+        ``r`` has the geometry of the leads and the covariates net of unit and period effects,
+        ``kept`` are the leads in the regression, ``redundant`` marks collinear covariates.
         """
         k = len(leads)
         name = "ImputationDiD.pretrend_test" if joint_test else "ImputationDiD"
-        some = np.asarray((X != 0).any(axis=0))
+        some = np.asarray((r != 0).any(axis=0))
         parts: List[str] = []
         then: List[str] = []
-        lost = [c for c, ok, s in zip(covariates, kept[k:], some[k:]) if s and not ok]
-        if lost:
+        if redundant.any():
             parts.append(
-                f"covariate(s) {lost} are collinear with other covariates and were dropped "
-                "from the regression of the pre-treatment leads."
+                f"covariate(s) {[c for c, m in zip(covariates, redundant) if m]} are collinear "
+                "with each other; what is redundant in them was dropped from the regression of "
+                "the pre-treatment leads."
             )
         absorbed = [h for h, s in zip(leads, some) if not s]
         if absorbed:
@@ -2239,19 +2240,18 @@ class _ImputationAggregationMixin:
                 f"event times {absorbed} are left out: unit and period effects explain them "
                 "completely, so the data say nothing about them."
             )
-        used = [h for h, ok in zip(leads, kept) if ok]
-        tied = np.flatnonzero(some[:k] & ~kept[:k])
+        used = [leads[j] for j in sorted(kept)]
+        tied = [j for j in range(k) if some[j] and j not in kept]
         relative: List[int] = []
         if len(tied):
             # A lead that is tied without the covariates too is not left out due to them.
-            limit = np.full(k, _TIED_LEAD)
-            alone = _independent_columns(X[:, :k], range(k - 1, -1, -1), limit)[1] > limit
-            X = X / np.where(some, np.linalg.norm(X, axis=0), 1.0)
-            shares = np.zeros((X.shape[1], len(tied)))
-            shares[kept] = np.linalg.lstsq(X[:, kept], X[:, tied], rcond=None)[0]
+            alone, _ = _independent_leads(r[:, :k], r[:, :0], range(k - 1, -1, -1))
+            in_model = [*kept, *range(k, r.shape[1])]
+            shares = np.zeros((r.shape[1], len(tied)))
+            shares[in_model] = np.linalg.lstsq(r[:, in_model], r[:, tied], rcond=None)[0]
             part = np.asarray((np.abs(shares) > 1e-6).any(axis=1))
-            with_leads = [leads[j] for j in tied if not alone[j]]
-            with_covariates = [leads[j] for j in tied if alone[j]]
+            with_leads = [leads[j] for j in tied if j not in alone]
+            with_covariates = [leads[j] for j in tied if j in alone]
             if with_leads:
                 parts.append(
                     f"event times {with_leads} are left out: unit and period effects tie them "

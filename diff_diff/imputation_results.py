@@ -804,7 +804,7 @@ class ImputationDiDResults(BaseResults, AggregationMixin):
                     f"{'P-value:':<30} {pt['p_value']:>10.4f}",
                     f"{'Degrees of freedom:':<30} {pt['df']:>10}",
                     f"{'Number of leads:':<30} {pt['n_leads']:>10}",
-                    *(["Leads left out (not identified): " + ", ".join(left_out)] * bool(left_out)),
+                    *(["Leads without a coefficient: " + ", ".join(left_out)] * bool(left_out)),
                     "-" * 85,
                     "",
                 ]

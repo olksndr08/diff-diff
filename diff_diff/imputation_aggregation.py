@@ -2189,9 +2189,14 @@ class _ImputationAggregationMixin:
         net = outcome_scale([y_dm[root_w > 0]])
         # A design close to collinear leaves rounding error in the residuals too, relative to
         # the outcome net of the fixed effects
-        rounding_factor = max(1.0, net / level / smallest) if level and net else 1.0
-        magnified *= rounding_factor
-        noise = ROUNDING_SE_RTOL * (level or 0.0) * rounding_factor
+        excess = net / level if level and net else 0.0
+        magnified *= max(1.0, excess / smallest)
+        # The joint test must not depend on which tied leads are left out: take all of them
+        s_all = np.linalg.svd(
+            np.column_stack([r[:, k:] @ vt[strong].T, r[:, :k]]), compute_uv=False
+        )
+        weakest = s_all[s_all > _TIED_LEAD].min(initial=1.0)
+        noise = ROUNDING_SE_RTOL * (level or 0.0) * max(1.0, excess / weakest)
         own = RoundingScreen(level)
         plain = {h: {**effects[h], "se": effects[h]["se"] / m} for h, m in zip(effects, magnified)}
         rounding = own.rows(plain, "event")

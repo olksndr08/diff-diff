@@ -975,7 +975,8 @@ class ImputationDiDResults(BaseResults, AggregationMixin):
             relative to those: a deviation at a lead left out moves them, with
             a size and sign that depend on the design. If a lead and the
             covariates are too close to collinear to be told apart, all leads
-            and the test are NaN, with a warning. ``rank_deficient_action="error"`` raises in both cases.
+            and the test are NaN, with a warning.
+            ``rank_deficient_action="error"`` raises in both cases.
             Without never-treated units the test cannot detect a trend that is
             the same linear function of event time in every cohort (such a trend
             biases the ATT only if it stops or changes at treatment).

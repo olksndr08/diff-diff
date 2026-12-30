@@ -1506,9 +1506,15 @@ class TestLeadsThatTheDataDoNotIdentify:
         expected = beta @ np.linalg.solve(factor * scores.T @ scores, beta) / len(kept)
         assert test["f_stat"] == pytest.approx(expected, rel=1e-8)
 
-    @pytest.mark.parametrize("noise", [1e-2, 1e-5, 1e-6, 0.0])
-    def test_variance_check_whichever_lead_is_left_out(self, noise, monkeypatch):
-        """Shocks of one cohort move one direction of the leads far more than the others."""
+    @pytest.mark.parametrize(
+        "noise, scale, jump",
+        [(1e-2, 1, 0), (1e-5, 1, 0), (1e-6, 1, 0), (2e-12, 1e-7, 1), (0, 1, 0)],
+    )
+    def test_variance_check_whichever_lead_is_left_out(self, noise, scale, jump, monkeypatch):
+        """Shocks of one cohort move one direction of the leads far more than the others.
+
+        With noise 2e-12 the smallest SE is just above the rounding level of the outcome.
+        """
         import diff_diff.imputation_aggregation as module
 
         rng = np.random.default_rng(0)
@@ -1516,11 +1522,14 @@ class TestLeadsThatTheDataDoNotIdentify:
             [(u, t, (4, 6, 8)[u % 3]) for u in range(120) for t in range(1, 9)],
             columns=["unit", "year", "cohort"],
         )
-        shock = rng.normal(size=120)[d.unit] * (d.cohort == 8)
+        shock = scale * rng.normal(size=120)[d.unit] * (d.cohort == 8)
         d["y"] = shock * d.year.map({1: 1.0, 3: -1.0}).fillna(0) + noise * rng.normal(size=len(d))
+        d["y"] += jump * (d.year - d.cohort == -2)
         result = ImputationDiD().fit(d, *COLS)
         select, leads, tests = module._independent_leads, list(range(-7, -1)), []
-        for pair in ((-7, -6), (-7, -4), (-6, -4), (-7, -2)):
+        for pair in itertools.combinations(leads, 2):
+            if pair in ((-7, -5), (-7, -3), (-5, -3)):
+                continue  # the others are not identified then
             last = [leads.index(h) for h in pair]
 
             def pair_last(r, basis, order, _last=last):
@@ -1532,7 +1541,7 @@ class TestLeadsThatTheDataDoNotIdentify:
             assert any("is singular" in m for m in messages) == (noise == 0)
             tests.append(test["f_stat"])
         assert np.isnan(tests).all() if noise == 0 else np.isfinite(tests).all()
-        assert tests == pytest.approx([tests[0]] * 4, rel=1e-3, nan_ok=True)
+        assert tests == pytest.approx([tests[0]] * 12, rel=1e-3, nan_ok=True)
 
     @pytest.mark.parametrize("cohorts, n_tested", [((4, 6, 8, 0), 5), ((4, 6, 8), 3)])
     def test_the_two_limits(self, cohorts, n_tested):
